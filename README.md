@@ -249,6 +249,52 @@ All 16 runs used sender timestamps and ITCHTRC2 traces. Every run had zero negat
 
 These measurements use the 128-byte ITCHTRC2 SPSC slot, versus 64 bytes in the historical baseline. Do not compare the new receive-to-book values directly with historical 64-byte-slot busy-poll results.
 
+## Sender syscall batching
+
+At maximum replay throughput, the single-datagram sender consumed approximately one CPU core, predominantly in kernel time. Replacing one blocking `send()` per datagram with blocking `sendmmsg()` batches of eight reduced successful send calls from 5M to 625K per run. Across six alternating 5M-message pairs, batching increased median throughput from 480.6K to 535.9K msg/s (+11.3%) and reduced system CPU per message from 1,998 to 1,838 ns (−7.4%). All runs completed with zero packet loss, partial sends, retries, or trace drops.
+
+The 8× reduction in send calls produced a much smaller reduction in system CPU, indicating that substantial per-datagram kernel work remains. Without kernel sampling, this experiment attributes the gain to batching the send path but does not isolate individual kernel functions.
+
+For an unpaced batch-8 replay, start the receiver without `--sender-tsc` and run:
+
+~~~bash
+./build/itch_replay itch/test1.itch 127.0.0.1 9999 \
+    --count 5000000 --cpu 9 --send-batch 8
+~~~
+
+A follow-up maximum-throughput sweep ran three unpaced 5M-message trials at each batch size, with sender timestamps disabled consistently and trace sampling set to 1/64. The CPU mapping remained replay 9, RX 6, parser 7, logger 8.
+
+| Send batch | Median throughput | Sender system CPU/message | RX CPU/message | Parse-thread CPU | Successful send calls | Sampled max SPSC depth (median; range) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 477.6K msg/s | 2,032 ns | 1,179 ns | 99.9% | 5,000,000 | 3,183; 357–4,525 |
+| 8 | 534.0K msg/s | 1,860 ns | 1,097 ns | 99.9% | 625,000 | 368; 245–11,049 |
+| 16 | 542.3K msg/s | 1,822 ns | 1,082 ns | 99.9% | 312,500 | 255; 152–5,633 |
+| 32 | 547.9K msg/s | 1,808 ns | 1,062 ns | 99.9% | 156,250 | 42; 24–6,265 |
+
+All 12 runs received and parsed all 5M messages, with zero loss, queue-full events, partial sends, retries, or trace drops. Increasing the batch from 8 to 32 added about 2.6% throughput, with diminishing gains from 16 to 32. The parser thread is a busy-poll consumer, so its approximately 100% CPU figure indicates that it occupies a core; it does not mean that `OrderBook::apply()` alone uses that core. The sampled queue depths showed no evidence of sustained buildup, and the sender remained near one core of CPU. This sweep omitted sender timestamps, so its absolute CPU figures are a separate configuration from the timestamped paired comparison above.
+
+### Trace-instrumentation check
+
+To check whether live trace recording was limiting this load, six alternating 5M-message pairs compared batch-32 replay with trace sampling at 1/64 against a counters-only receiver (`--no-trace`). Sender timestamps were disabled in both configurations. Both used the same 128-byte SPSC slot, socket buffer, receive mode, CPU mapping, and sender binary.
+
+| Receiver instrumentation | Median achieved rate | Parser CPU/message | Empty queue polls/message |
+|---|---:|---:|---:|
+| Trace sampled 1/64 | 537.9K msg/s | 1,857 ns | 67.9 |
+| Counters only | 538.2K msg/s | 1,857 ns | 70.7 |
+
+The median throughput difference was about 0.05%, below the 1.46% median absolute variation measured by the earlier A/A control. One counters-only run was notably slower, so these trials show no repeatable throughput gain from disabling trace recording at this sampling rate; they do not establish that tracing has zero cost. All 12 runs received and parsed all 5M packets, with zero loss, queue-full events, and trace drops in the traced runs. Queue-depth samples did not show sustained buildup. The parser made roughly 61–75 unsuccessful queue polls per message, consistent with the busy-poll loop spending much of its time checking an empty queue. The per-poll counters themselves add instrumentation overhead and are present in both configurations.
+
+Reproduce the comparison with:
+
+~~~bash
+TRACE=1 SENDER_TSC=0 SEND_BATCH=32 MODE=rev3 RATE=0 COUNT=5000000 SAMPLE=64 \
+  REPLAY_CPU=9 RX_CPU=6 PARSE_CPU=7 LOG_CPU=8 scripts/run_pipeline.sh
+TRACE=0 SENDER_TSC=0 SEND_BATCH=32 MODE=rev3 RATE=0 COUNT=5000000 SAMPLE=64 \
+  REPLAY_CPU=9 RX_CPU=6 PARSE_CPU=7 LOG_CPU=8 scripts/run_pipeline.sh
+~~~
+
+This comparison isolates the trace timestamps, trace-queue traffic, and logger from the counters-only path. It does not test a smaller SPSC slot; the 128-byte slot remains in both runs.
+
 ## SPSC queue
 
 The receive and parse threads communicate through a bounded single-producer, single-consumer ring.

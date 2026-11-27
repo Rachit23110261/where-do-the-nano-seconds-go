@@ -24,6 +24,9 @@ RCVBUF     ?= 33554432
 SAMPLE     ?= 1
 RX_MODE    ?= recv
 RX_BATCH   ?= 16
+TRACE      ?= 1
+SENDER_TSC ?= 1
+SEND_BATCH ?= 1
 REPLAY_CPU ?= 2
 RX_CPU     ?= 3
 PARSE_CPU  ?= 4
@@ -45,7 +48,7 @@ BINS += $(B)/spsc_test $(B)/spsc_test_tsan
 endif
 
 # Every experiment passes its settings to the runner through the environment.
-export DATA COUNT PORT RCVBUF SAMPLE RX_MODE RX_BATCH \
+export DATA COUNT PORT RCVBUF SAMPLE RX_MODE RX_BATCH TRACE SENDER_TSC SEND_BATCH \
 	REPLAY_CPU RX_CPU PARSE_CPU LOG_CPU PY TAG
 export BUILD_FLAGS := $(CXXFLAGS)
 
@@ -58,7 +61,7 @@ all: $(BINS)
 $(B):
 	@mkdir -p $@
 
-$(B)/itch_replay: itch/itch_replay.cpp | $(B)
+$(B)/itch_replay: itch/itch_replay.cpp itch/send_batch.hpp | $(B)
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
 
 $(B)/itch_count: itch/itch_count.cpp | $(B)

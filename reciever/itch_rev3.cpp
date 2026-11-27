@@ -19,7 +19,7 @@
 //         -o itch_rev3 itch_rev3.cpp
 // Usage:  ./itch_rev3 <port> [--rcvbuf N] [--rx-cpu C] [--parse-cpu C]
 //                     [--log-cpu C] [--mlock] [--trace FILE] [--sample K]
-//                     [--sender-tsc]
+//                     [--sender-tsc] [--no-trace]
 
 #include "../spsc/spsc.hpp"
 #include "../orderbook/orderbook.hpp"
@@ -110,6 +110,7 @@ struct Args {
     unsigned batch = 16;
     uint64_t expect = 0;                         // 0 means idle-timeout shutdown
     bool sender_tsc = false;
+    bool trace_enabled = true;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -117,7 +118,7 @@ Args parse_args(int argc, char** argv) {
         std::fprintf(stderr, "usage: %s <port> [--rcvbuf N] [--rx-cpu C] [--parse-cpu C] "
                              "[--log-cpu C] [--mlock] [--trace FILE] [--sample K] "
                              "[--rx-mode recv|recvmmsg|busy-poll] "
-                             "[--batch N] [--expect N] [--sender-tsc]\n", argv[0]);
+                             "[--batch N] [--expect N] [--sender-tsc] [--no-trace]\n", argv[0]);
         std::exit(2);
     }
     Args a; a.port = uint16_t(std::stoul(argv[1]));
@@ -125,12 +126,13 @@ Args parse_args(int argc, char** argv) {
         std::string o = argv[i];
         if (o == "--mlock") { a.mlock = true; continue; }
         if (o == "--sender-tsc") { a.sender_tsc = true; continue; }
+        if (o == "--no-trace") { a.trace_enabled = false; continue; }
         if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", o.c_str()); std::exit(2); }
         if      (o == "--rcvbuf")    a.rcvbuf    = std::stoi(argv[++i]);
         else if (o == "--rx-cpu")    a.rx_cpu    = std::stoi(argv[++i]);
         else if (o == "--parse-cpu") a.parse_cpu = std::stoi(argv[++i]);
         else if (o == "--log-cpu")   a.log_cpu   = std::stoi(argv[++i]);
-        else if (o == "--trace")     a.trace     = argv[++i];
+        else if (o == "--trace")     { a.trace = argv[++i]; a.trace_enabled = true; }
         else if (o == "--sample")    a.sample    = std::max<uint64_t>(1, std::stoull(argv[++i]));
         else if (o == "--rx-mode") {
             const std::string mode = argv[++i];
@@ -207,6 +209,7 @@ struct RxStats {
     uint64_t received = 0, lost = 0, reordered = 0, malformed = 0, expected = 0;
     uint64_t first_seq = UINT64_MAX, queue_full = 0, max_depth = 0;
     uint64_t t_first = 0, t_last = 0;
+    std::atomic<bool> traffic_started{false};
     uint64_t datagrams = 0;
     uint64_t receive_calls = 0;
     uint64_t receive_attempts = 0;
@@ -232,7 +235,8 @@ static uint64_t thread_involuntary_context_switches() {
 }
 
 void rx_loop(int fd, Queue& q, std::atomic<bool>& rx_done, RxStats& s,
-             RxMode mode, unsigned batch, uint64_t expect, bool sender_tsc) {
+             RxMode mode, unsigned batch, uint64_t expect, bool sender_tsc,
+             bool trace_enabled) {
     constexpr std::size_t kDatagramBuffer = 2048;
 
     // Separate arrays: recvmmsg expects a contiguous mmsghdr array.
@@ -295,6 +299,7 @@ void rx_loop(int fd, Queue& q, std::atomic<bool>& rx_done, RxStats& s,
         if (s.received == 0) {
             s.first_seq = seq;
             s.t_first = tscx::mono_ns();
+            s.traffic_started.store(true, std::memory_order_release);
             if (seq != 0) {
                 std::fprintf(stderr, "WARNING: first seq = %llu\n",
                              static_cast<unsigned long long>(seq));
@@ -426,7 +431,7 @@ void rx_loop(int fd, Queue& q, std::atomic<bool>& rx_done, RxStats& s,
 
         // Timestamp immediately after the receive call returns. All entries
         // in a batch share it, so earlier entries count toward later ones.
-        const uint64_t t_rx = tscx::tsc();
+        const uint64_t t_rx = trace_enabled ? tscx::tsc() : 0;
 
         if (!cpu_started) {
             cpu_start = thread_cpu_ns();
@@ -483,32 +488,57 @@ const char* rx_mode_name(RxMode mode) {
 struct ParseStats {
     std::array<uint64_t, 256> counts{};
     uint64_t parsed = 0, traced = 0, trace_dropped = 0;
+    uint64_t parse_loop_iterations = 0, empty_queue_polls = 0;
+    uint64_t parse_cpu_ns = 0;
+    uint64_t parse_window_ns = 0;
     std::unique_ptr<itch::OrderBook> book = std::make_unique<itch::OrderBook>();
 };
 
-void parse_loop(Queue& q, TraceQueue& tq, std::atomic<bool>& rx_done,
-                std::atomic<bool>& parse_done, uint64_t sample, ParseStats& p) {
+void parse_loop(Queue& q, TraceQueue* tq, bool trace_enabled,
+                std::atomic<bool>& rx_done,
+                std::atomic<bool>& parse_done,
+                const std::atomic<bool>& traffic_started,
+                uint64_t sample, ParseStats& p) {
+    uint64_t cpu_start = 0;
+    uint64_t wall_start = 0;
+    bool measuring = false;
     Slot s;
     uint64_t k = 0;
     auto handle = [&](const Slot& sl) {
-        const uint64_t t_deq = tscx::tsc();                    // T2: after pop
+        const uint64_t t_deq = trace_enabled ? tscx::tsc() : 0; // T2: after pop
         p.book->apply(sl.msg);
-        const uint64_t t_book = tscx::tsc();                   // T3: book updated
+        const uint64_t t_book = trace_enabled ? tscx::tsc() : 0; // T3: book updated
         p.counts[sl.msg[0]]++;
         ++p.parsed;
-        if (++k == sample) {
+        if (trace_enabled && ++k == sample) {
             k = 0;
             Trace tr{sl.t_send, sl.t_rx, t_deq, t_book, sl.msg[0], {}};
-            if (tq.try_push(tr)) ++p.traced; else ++p.trace_dropped;   // never block
+            if (tq->try_push(tr)) ++p.traced; else ++p.trace_dropped;   // never block
         }
     };
+    auto try_pop = [&](Slot& out) {
+        ++p.parse_loop_iterations;
+        if (q.try_pop(out))
+            return true;
+        ++p.empty_queue_polls;
+        return false;
+    };
     for (;;) {
-        if (q.try_pop(s)) { handle(s); continue; }
+        if (!measuring && traffic_started.load(std::memory_order_acquire)) {
+            cpu_start = thread_cpu_ns();
+            wall_start = tscx::mono_ns();
+            measuring = true;
+        }
+        if (try_pop(s)) { handle(s); continue; }
         if (rx_done.load(std::memory_order_acquire)) {
-            while (q.try_pop(s)) handle(s);
+            while (try_pop(s)) handle(s);
             break;
         }
         cpu_relax();
+    }
+    if (measuring) {
+        p.parse_cpu_ns = thread_cpu_ns() - cpu_start;
+        p.parse_window_ns = tscx::mono_ns() - wall_start;
     }
     parse_done.store(true, std::memory_order_release);
 }
@@ -556,35 +586,54 @@ int main(int argc, char** argv) {
                 cpn, cpn, (unsigned long long)ov.min_cycles, ov.mean_cycles, ov.mean_cycles / cpn);
 
     // ---- trace file ----
-    FILE* f = std::fopen(a.trace.c_str(), "wb");
-    if (!f) die("fopen trace");
-    TraceHeader h{}; std::memcpy(h.magic, "ITCHTRC2", 8); h.cycles_per_ns = cpn;
-    std::fwrite(&h, sizeof h, 1, f);
+    FILE* f = nullptr;
+    TraceHeader h{};
+    if (a.trace_enabled) {
+        f = std::fopen(a.trace.c_str(), "wb");
+        if (!f) die("fopen trace");
+        std::memcpy(h.magic, "ITCHTRC2", 8);
+        h.cycles_per_ns = cpn;
+        std::fwrite(&h, sizeof h, 1, f);
+    }
 
     int fd = open_socket(a);
     auto q  = std::make_unique<Queue>();          // value-init touches pages now
-    auto tq = std::make_unique<TraceQueue>();
+    std::unique_ptr<TraceQueue> tq;
+    if (a.trace_enabled)
+        tq = std::make_unique<TraceQueue>();
 
     std::atomic<bool> rx_done{false}, parse_done{false};
     RxStats rs; ParseStats ps; uint64_t written = 0;
 
-    std::printf("listening on 127.0.0.1:%u (trace -> %s, sample 1/%llu)\n",
-                a.port, a.trace.c_str(), (unsigned long long)a.sample);
+    if (a.trace_enabled) {
+        std::printf("listening on 127.0.0.1:%u (trace -> %s, sample 1/%llu)\n",
+                    a.port, a.trace.c_str(), (unsigned long long)a.sample);
+    } else {
+        std::printf("listening on 127.0.0.1:%u (trace disabled)\n", a.port);
+    }
     std::fflush(stdout);
 
-    std::thread logger(log_loop, std::ref(*tq), std::ref(parse_done), f, std::ref(written));
-    pin_thread(logger, a.log_cpu);
-    std::thread parser(parse_loop, std::ref(*q), std::ref(*tq), std::ref(rx_done),
-                       std::ref(parse_done), a.sample, std::ref(ps));
+    std::thread logger;
+    if (a.trace_enabled) {
+        logger = std::thread(log_loop, std::ref(*tq), std::ref(parse_done),
+                             f, std::ref(written));
+        pin_thread(logger, a.log_cpu);
+        pthread_setname_np(logger.native_handle(), "logger");
+    }
+    std::thread parser(parse_loop, std::ref(*q), tq.get(), a.trace_enabled,
+                       std::ref(rx_done),
+                       std::ref(parse_done), std::cref(rs.traffic_started),
+                       a.sample, std::ref(ps));
     pin_thread(parser, a.parse_cpu);
     std::thread rx(rx_loop, fd, std::ref(*q), std::ref(rx_done), std::ref(rs),
-                   a.rx_mode, a.batch, a.expect, a.sender_tsc);
+                   a.rx_mode, a.batch, a.expect, a.sender_tsc,
+                   a.trace_enabled);
     pin_thread(rx, a.rx_cpu);
-    pthread_setname_np(logger.native_handle(), "logger");
     pthread_setname_np(parser.native_handle(), "parse");
     pthread_setname_np(rx.native_handle(),     "rx");
 
-    rx.join(); parser.join(); logger.join();
+    rx.join(); parser.join();
+    if (logger.joinable()) logger.join();
     close(fd);
 
     std::printf(
@@ -620,10 +669,29 @@ int main(int argc, char** argv) {
     }
     std::putchar('\n');
 
-    h.records = written; h.dropped = ps.trace_dropped;
-    std::fseek(f, 0, SEEK_SET);
-    std::fwrite(&h, sizeof h, 1, f);
-    std::fclose(f);
+    std::printf(
+        "parse_cpu_ns=%llu parse_cpu_ns_per_message=%.1f "
+        "parse_cpu_utilization_pct=%.1f\n",
+        static_cast<unsigned long long>(ps.parse_cpu_ns),
+        ps.parsed ? double(ps.parse_cpu_ns) / double(ps.parsed) : 0.0,
+        ps.parse_window_ns
+            ? 100.0 * double(ps.parse_cpu_ns) / double(ps.parse_window_ns)
+            : 0.0);
+
+    std::printf(
+        "parse_loop_iterations=%llu messages_processed=%llu "
+        "empty_queue_polls=%llu empty_polls_per_message=%.2f\n",
+        static_cast<unsigned long long>(ps.parse_loop_iterations),
+        static_cast<unsigned long long>(ps.parsed),
+        static_cast<unsigned long long>(ps.empty_queue_polls),
+        ps.parsed ? double(ps.empty_queue_polls) / double(ps.parsed) : 0.0);
+
+    if (f) {
+        h.records = written; h.dropped = ps.trace_dropped;
+        std::fseek(f, 0, SEEK_SET);
+        std::fwrite(&h, sizeof h, 1, f);
+        std::fclose(f);
+    }
 
     const double elapsed_secs = (rs.t_last - rs.t_first) / 1e9;
     const double secs = elapsed_secs - (a.expect == 0 ? 2.0 : 0.0);
@@ -641,6 +709,11 @@ int main(int argc, char** argv) {
                 (unsigned long long)b.applied, (unsigned long long)b.missing_ref,
                 (unsigned long long)b.over_exec, (unsigned long long)b.dup_ref,
                 (unsigned long long)b.crossed, ps.book->live_orders());
-    std::printf("trace: written=%llu dropped=%llu -> %s\n",
-                (unsigned long long)written, (unsigned long long)ps.trace_dropped, a.trace.c_str());
+    if (a.trace_enabled) {
+        std::printf("trace: written=%llu dropped=%llu -> %s\n",
+                    (unsigned long long)written,
+                    (unsigned long long)ps.trace_dropped, a.trace.c_str());
+    } else {
+        std::printf("trace: disabled written=0 dropped=0\n");
+    }
 }

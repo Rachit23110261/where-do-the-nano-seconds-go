@@ -24,6 +24,9 @@ RCVBUF=${RCVBUF:-33554432}
 SAMPLE=${SAMPLE:-1}
 RX_MODE=${RX_MODE:-recv}
 RX_BATCH=${RX_BATCH:-16}
+TRACE=${TRACE:-1}
+SENDER_TSC=${SENDER_TSC:-1}
+SEND_BATCH=${SEND_BATCH:-1}
 RX_TIMEOUT=${RX_TIMEOUT:-}
 REPLAY_CPU=${REPLAY_CPU:-2}
 RX_CPU=${RX_CPU:-3}
@@ -47,6 +50,13 @@ if [[ -z $RX_TIMEOUT ]]; then
 fi
 
 die() { echo "ERROR: $*" >&2; exit 1; }
+
+[[ $TRACE == 0 || $TRACE == 1 ]] || die "TRACE must be 0 or 1"
+[[ $SENDER_TSC == 0 || $SENDER_TSC == 1 ]] || die "SENDER_TSC must be 0 or 1"
+case $SEND_BATCH in 1|8|16|32) ;; *) die "SEND_BATCH must be 1, 8, 16, or 32" ;; esac
+if (( SEND_BATCH > 1 && RATE != 0 )); then
+  die "SEND_BATCH greater than 1 requires RATE=0 (unpaced replay)"
+fi
 
 # ---- pre-flight checks -----------------------------------------------------------
 [[ -f $DATA ]] || die "data file $DATA not found"
@@ -81,7 +91,9 @@ mkdir -p "$OUT"
   echo "count/rate  : $COUNT msgs @ $([[ $RATE == 0 ]] && echo max || echo "$RATE msg/s")"
   echo "rcvbuf      : $RCVBUF   sample: 1/$SAMPLE"
   echo "rx mode     : $RX_MODE   batch: $RX_BATCH   expect: $COUNT"
-  echo "sender TSC  : $([[ $MODE == rev3 ]] && echo enabled || echo disabled)"
+  echo "sender TSC  : $([[ $MODE == rev3 && $SENDER_TSC == 1 ]] && echo enabled || echo disabled)"
+  echo "trace       : $([[ $MODE == rev3 && $TRACE == 1 ]] && echo enabled || echo disabled)"
+  echo "send batch  : $SEND_BATCH"
   echo "rx timeout  : ${RX_TIMEOUT}s"
   echo "cpus        : replay=$REPLAY_CPU rx=$RX_CPU parse=$PARSE_CPU log=$LOG_CPU"
   echo "build flags : $BUILD_FLAGS"
@@ -102,8 +114,13 @@ RX_ARGS=("$PORT")
 [[ $RCVBUF != 0 ]] && RX_ARGS+=(--rcvbuf "$RCVBUF")
 if [[ $MODE == rev3 ]]; then
     RX_ARGS+=(--rx-cpu "$RX_CPU" --parse-cpu "$PARSE_CPU" --log-cpu "$LOG_CPU"
-              --mlock --trace "$OUT/trace.bin" --sample "$SAMPLE"
-              --expect "$COUNT" --rx-mode "$RX_MODE" --sender-tsc)
+              --mlock --expect "$COUNT" --rx-mode "$RX_MODE")
+    if [[ $TRACE == 1 ]]; then
+        RX_ARGS+=(--trace "$OUT/trace.bin" --sample "$SAMPLE")
+    else
+        RX_ARGS+=(--no-trace)
+    fi
+    [[ $SENDER_TSC == 1 ]] && RX_ARGS+=(--sender-tsc)
     if [[ $RX_MODE == recvmmsg ]]; then
         RX_ARGS+=(--batch "$RX_BATCH")
     fi
@@ -127,7 +144,12 @@ grep -q "listening" "$OUT/receiver.log" || die "receiver never reported 'listeni
 echo ">>> [$NAME] replaying $COUNT msgs @ $([[ $RATE == 0 ]] && echo max || echo "$RATE/s") ..."
 REPLAY_ARGS=("$DATA" 127.0.0.1 "$PORT" --count "$COUNT" --cpu "$REPLAY_CPU")
 [[ $RATE != 0 ]] && REPLAY_ARGS+=(--rate "$RATE")
-[[ $MODE == rev3 ]] && REPLAY_ARGS+=(--timestamp)
+if [[ $MODE == rev3 && $SENDER_TSC == 1 ]]; then
+    REPLAY_ARGS+=(--timestamp)
+fi
+if (( SEND_BATCH > 1 )); then
+    REPLAY_ARGS+=(--send-batch "$SEND_BATCH")
+fi
 "$B/itch_replay" "${REPLAY_ARGS[@]}" > "$OUT/replay.log" 2>&1
 
 if wait "$RX_PID"; then
@@ -138,7 +160,7 @@ fi
 trap - EXIT
 
 # ---- analyse -----------------------------------------------------------------------
-if [[ $MODE == rev3 && -f $OUT/trace.bin ]]; then
+if [[ $MODE == rev3 && $TRACE == 1 && -f $OUT/trace.bin ]]; then
     "$PY" reciever/analyze.py "$OUT/trace.bin" > "$OUT/analyze.txt" 2>&1 || true
 fi
 
