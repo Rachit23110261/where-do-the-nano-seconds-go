@@ -22,6 +22,13 @@ results/
 *.data
 *.data.old
 
+# local diagnostics
+vm_before.txt
+vm_after.txt
+quiet_cpu4.txt
+trace_cpu4.txt
+sched.data
+
 # python / editor
 __pycache__/
 *.pyc

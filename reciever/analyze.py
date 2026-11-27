@@ -12,16 +12,18 @@ import sys
 import numpy as np
 
 HDR = np.dtype([("magic", "S8"), ("cpn", "<f8"), ("records", "<u8"), ("dropped", "<u8")])
-REC = np.dtype([("t_rx", "<u8"), ("t_deq", "<u8"), ("t_book", "<u8"),
-                ("type", "u1"), ("pad", "V7")])
+REC_V1 = np.dtype([("t_rx", "<u8"), ("t_deq", "<u8"), ("t_book", "<u8"),
+                   ("type", "u1"), ("pad", "V7")])
+REC_V2 = np.dtype([("t_send", "<u8"), ("t_rx", "<u8"), ("t_deq", "<u8"),
+                   ("t_book", "<u8"), ("type", "u1"), ("pad", "V7")])
 PCTS = [50, 90, 99, 99.9, 99.99]
 
 
 def row(name, ns):
     if ns.size == 0:
-        return f"{name:<22}{'(no data)':>10}"
+        return f"{name:<30}{'(no data)':>10}"
     p = np.percentile(ns, PCTS)
-    return (f"{name:<22}" + "".join(f"{v:>10.0f}" for v in p)
+    return (f"{name:<30}" + "".join(f"{v:>10.0f}" for v in p)
             + f"{ns.max():>12.0f}{ns.mean():>10.0f}")
 
 
@@ -33,11 +35,18 @@ def main():
     a = ap.parse_args()
 
     h = np.fromfile(a.trace, dtype=HDR, count=1)[0]
-    if h["magic"] != b"ITCHTRC1":
-        sys.exit("not an ITCHTRC1 trace file")
+    if h["magic"] == b"ITCHTRC1":
+        rec_dtype = REC_V1
+        version = 1
+    elif h["magic"] == b"ITCHTRC2":
+        rec_dtype = REC_V2
+        version = 2
+    else:
+        sys.exit("not a supported ITCHTRC trace file (expected ITCHTRC1 or ITCHTRC2)")
     cpn = float(h["cpn"])
-    r = np.fromfile(a.trace, dtype=REC, offset=HDR.itemsize)
+    r = np.fromfile(a.trace, dtype=rec_dtype, offset=HDR.itemsize)
     print(f"file      : {a.trace}")
+    print(f"format    : ITCHTRC{version}")
     print(f"records   : {r.size:,} (header says {int(h['records']):,}), "
           f"dropped in recorder: {int(h['dropped']):,}")
     print(f"TSC       : {cpn:.4f} cycles/ns")
@@ -58,13 +67,35 @@ def main():
         print(f"WARNING: {neg:,} records with t_deq < t_rx -> TSC not synchronised "
               "across cores (common on VMs). Treat cross-core 'queue' numbers with care.\n")
 
-    hdr = f"{'stage (ns)':<22}" + "".join(f"{'p'+str(p):>10}" for p in PCTS) \
+    hdr = f"{'stage (ns)':<30}" + "".join(f"{'p'+str(p):>10}" for p in PCTS) \
         + f"{'max':>12}{'mean':>10}"
     print(hdr)
     print("-" * len(hdr))
     print(row("queue  (rx -> deq)", queue))
     print(row("book   (deq -> book)", book))
-    print(row("total  (rx -> book)", total))
+    print(row("total  (rx return -> book)", total))
+
+    if version == 2:
+        t_send = r["t_send"].astype(np.int64)
+        valid_sender_ts = t_send > 0
+        if valid_sender_ts.any():
+            send_to_rx = (t_rx[valid_sender_ts] - t_send[valid_sender_ts]) / cpn
+            send_to_book = (t_book[valid_sender_ts] - t_send[valid_sender_ts]) / cpn
+            print(row("send -> rx return", send_to_rx))
+            print(row("send -> book", send_to_book))
+            missing_sender_ts = int((~valid_sender_ts).sum())
+            if missing_sender_ts:
+                print(f"WARNING: {missing_sender_ts:,} records lack sender timestamps")
+            neg_sender = int((send_to_rx < 0).sum())
+            neg_end_to_end = int((send_to_book < 0).sum())
+            print(f"negative send->receive deltas = {neg_sender:,}")
+            print(f"negative send->book deltas    = {neg_end_to_end:,}")
+            if neg_sender or neg_end_to_end:
+                print(f"WARNING: {neg_sender:,} send->receive and {neg_end_to_end:,} "
+                      "send->book records have negative TSC deltas; "
+                      "cross-core TSC comparison may be invalid")
+        else:
+            print("sender timestamps: absent (replay without --timestamp)")
 
     # Book cost by message type (same-core delta: always trustworthy)
     print(f"\n{'book cost by type':<22}{'count':>12}{'p50':>10}{'p99':>10}{'p99.9':>10}{'max':>12}")
@@ -96,4 +127,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

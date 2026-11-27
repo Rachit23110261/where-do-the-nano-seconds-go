@@ -1,7 +1,8 @@
 // itch_replay.cpp - Replay a NASDAQ ITCH 5.0 file over UDP.
 //
-// UDP payload per datagram:
-//   [uint64 seq (host byte order)][uint16 len (big-endian, as in file)][ITCH message (len bytes)]
+// UDP payload per datagram (legacy):
+//   [uint64 seq (host byte order)][uint16 len (big-endian)][ITCH message]
+// With --timestamp, an additional host-order uint64 TSC is inserted after seq.
 //
 // Build:
 //   g++ -O2 -std=c++20 -Wall -Wextra -o itch_replay itch_replay.cpp
@@ -10,6 +11,7 @@
 //     --rate N   messages/sec (0 = as fast as possible, default)
 //     --count N  stop after N messages (default: whole file)
 //     --cpu C    pin this process to CPU core C
+//     --timestamp include a TSC timestamp immediately before each send attempt
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -28,10 +30,15 @@
 #include <ctime>
 #include <string>
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <x86intrin.h>
+#endif
+
 namespace {
 
 constexpr size_t kMaxPayload = 2048;   // largest ITCH 5.0 msg is ~50 bytes; plenty of headroom
 constexpr size_t kSeqBytes   = 8;
+constexpr size_t kTimestampBytes = 8;
 constexpr size_t kLenBytes   = 2;
 
 [[noreturn]] void die(const char* what) {
@@ -43,6 +50,18 @@ inline uint64_t now_ns() {
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return uint64_t(ts.tv_sec) * 1'000'000'000ull + uint64_t(ts.tv_nsec);
+}
+
+inline uint64_t read_tsc() {
+#if defined(__x86_64__) || defined(__i386__)
+    _mm_lfence();
+    unsigned aux;
+    const uint64_t value = __rdtscp(&aux);
+    _mm_lfence();
+    return value;
+#else
+    return now_ns();
+#endif
 }
 
 inline void cpu_relax() {
@@ -60,11 +79,12 @@ struct Args {
     uint64_t    rate = 0;            // 0 = max speed
     uint64_t    count = UINT64_MAX;  // default: whole file
     int         cpu  = -1;           // -1 = don't pin
+    bool        timestamp = false;   // add sender TSC to packet header
 };
 
 void usage(const char* prog) {
     std::fprintf(stderr,
-        "usage: %s <file.itch> <dst_ip> <dst_port> [--rate N] [--count N] [--cpu C]\n", prog);
+        "usage: %s <file.itch> <dst_ip> <dst_port> [--rate N] [--count N] [--cpu C] [--timestamp]\n", prog);
     std::exit(2);
 }
 
@@ -76,6 +96,7 @@ Args parse_args(int argc, char** argv) {
     a.port = static_cast<uint16_t>(std::stoul(argv[3]));
     for (int i = 4; i < argc; ++i) {
         std::string opt = argv[i];
+        if (opt == "--timestamp") { a.timestamp = true; continue; }
         if (i + 1 >= argc) usage(argv[0]);
         if      (opt == "--rate")  a.rate  = std::stoull(argv[++i]);
         else if (opt == "--count") a.count = std::stoull(argv[++i]);
@@ -130,9 +151,13 @@ int make_udp_socket(const char* ip, uint16_t port, sockaddr_in& dst) {
 
 // Send one datagram, retrying while the kernel send buffer is full.
 // Returns number of retries needed.
-uint64_t send_all(int fd, const uint8_t* pkt, size_t len) {
+uint64_t send_all(int fd, uint8_t* pkt, size_t len, bool timestamp) {
     uint64_t retries = 0;
     for (;;) {
+        if (timestamp) {
+            const uint64_t t_send = read_tsc();
+            std::memcpy(pkt + kSeqBytes, &t_send, sizeof t_send);
+        }
         ssize_t r = send(fd, pkt, len, 0);
         if (r == static_cast<ssize_t>(len)) return retries;
         if (r < 0 && (errno == ENOBUFS || errno == EAGAIN || errno == EINTR)) {
@@ -174,15 +199,17 @@ int main(int argc, char** argv) {
         // ---- framing: 2-byte big-endian length ----
         const uint16_t n = static_cast<uint16_t>((data[p] << 8) | data[p + 1]);
         if (n == 0 || p + kLenBytes + n > size) break;            // corrupt / truncated tail
-        if (kSeqBytes + kLenBytes + n > kMaxPayload) {
+        if (kSeqBytes + (a.timestamp ? kTimestampBytes : 0) + kLenBytes + n > kMaxPayload) {
             std::fprintf(stderr, "message too large at offset %zu (len=%u)\n", p, n);
             break;
         }
 
-        // ---- build packet: [seq][len][msg] ----
+        // ---- build packet: [seq][(optional t_send)][len][msg] ----
+        const size_t header_len = kSeqBytes +
+            (a.timestamp ? kTimestampBytes : 0) + kLenBytes;
         std::memcpy(pkt, &seq, kSeqBytes);
-        std::memcpy(pkt + kSeqBytes, data + p, kLenBytes + n);
-        const size_t pkt_len = kSeqBytes + kLenBytes + n;
+        std::memcpy(pkt + header_len - kLenBytes, data + p, kLenBytes + n);
+        const size_t pkt_len = header_len + n;
 
         // ---- pacing against an absolute schedule (no drift) ----
         if (gap_ns) {
@@ -191,7 +218,7 @@ int main(int argc, char** argv) {
         }
 
         // ---- send ----
-        retries += send_all(fd, pkt, pkt_len);
+        retries += send_all(fd, pkt, pkt_len, a.timestamp);
 
         bytes += pkt_len;
         ++seq;
@@ -200,6 +227,7 @@ int main(int argc, char** argv) {
 
     const double secs = double(now_ns() - start_ns) / 1e9;
     std::printf("sent      = %llu msgs\n", static_cast<unsigned long long>(seq));
+    std::printf("sender TSC timestamps = %s\n", a.timestamp ? "enabled" : "disabled");
     std::printf("bytes     = %llu\n",      static_cast<unsigned long long>(bytes));
     std::printf("elapsed   = %.3f s\n",    secs);
     std::printf("rate      = %.0f msg/s\n", secs > 0 ? double(seq) / secs : 0.0);
@@ -211,4 +239,3 @@ int main(int argc, char** argv) {
     close(fd);
     return 0;
 }
-

@@ -22,12 +22,29 @@ RATE=${RATE:-100000}
 PORT=${PORT:-9999}
 RCVBUF=${RCVBUF:-33554432}
 SAMPLE=${SAMPLE:-1}
+RX_MODE=${RX_MODE:-recv}
+RX_BATCH=${RX_BATCH:-16}
+RX_TIMEOUT=${RX_TIMEOUT:-}
 REPLAY_CPU=${REPLAY_CPU:-2}
 RX_CPU=${RX_CPU:-3}
 PARSE_CPU=${PARSE_CPU:-4}
 LOG_CPU=${LOG_CPU:-5}
 PY=${PY:-python3}
 TAG=${TAG:-}
+# Build / optimization metadata.
+OPT_LEVEL=${OPT_LEVEL:-unknown}
+MARCH=${MARCH:-default}
+LTO=${LTO:-0}
+PGO=${PGO:-none}
+BUILD_FLAGS=${BUILD_FLAGS:-unknown}
+
+if [[ -z $RX_TIMEOUT ]]; then
+  if (( RATE > 0 )); then
+    RX_TIMEOUT=$((COUNT / RATE + (COUNT % RATE != 0) + 30))
+  else
+    RX_TIMEOUT=600
+  fi
+fi
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -63,8 +80,15 @@ mkdir -p "$OUT"
   echo "data        : $DATA ($(stat -c %s "$DATA") bytes)"
   echo "count/rate  : $COUNT msgs @ $([[ $RATE == 0 ]] && echo max || echo "$RATE msg/s")"
   echo "rcvbuf      : $RCVBUF   sample: 1/$SAMPLE"
+  echo "rx mode     : $RX_MODE   batch: $RX_BATCH   expect: $COUNT"
+  echo "sender TSC  : $([[ $MODE == rev3 ]] && echo enabled || echo disabled)"
+  echo "rx timeout  : ${RX_TIMEOUT}s"
   echo "cpus        : replay=$REPLAY_CPU rx=$RX_CPU parse=$PARSE_CPU log=$LOG_CPU"
-  echo "flags       : ${BUILD_FLAGS:-unknown}"
+  echo "build flags : $BUILD_FLAGS"
+  echo "opt level   : $OPT_LEVEL"
+  echo "march       : $MARCH"
+  echo "lto         : $LTO"
+  echo "pgo         : $PGO"
   echo "git         : $(git rev-parse --short HEAD 2>/dev/null || echo n/a)$(git diff --quiet 2>/dev/null || echo ' (dirty)')"
   echo "kernel      : $(uname -r)"
   echo "cpu model   : $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
@@ -78,12 +102,17 @@ RX_ARGS=("$PORT")
 [[ $RCVBUF != 0 ]] && RX_ARGS+=(--rcvbuf "$RCVBUF")
 if [[ $MODE == rev3 ]]; then
     RX_ARGS+=(--rx-cpu "$RX_CPU" --parse-cpu "$PARSE_CPU" --log-cpu "$LOG_CPU"
-              --mlock --trace "$OUT/trace.bin" --sample "$SAMPLE")
+              --mlock --trace "$OUT/trace.bin" --sample "$SAMPLE"
+              --expect "$COUNT" --rx-mode "$RX_MODE" --sender-tsc)
+    if [[ $RX_MODE == recvmmsg ]]; then
+        RX_ARGS+=(--batch "$RX_BATCH")
+    fi
 else
     RX_ARGS+=(--cpu "$RX_CPU")
 fi
 
-stdbuf -oL -eL "$RX_BIN" "${RX_ARGS[@]}" > "$OUT/receiver.log" 2>&1 &
+stdbuf -oL -eL timeout --signal=TERM --kill-after=5s "${RX_TIMEOUT}s" \
+    "$RX_BIN" "${RX_ARGS[@]}" > "$OUT/receiver.log" 2>&1 &
 RX_PID=$!
 trap 'kill $RX_PID 2>/dev/null || true' EXIT
 
@@ -98,9 +127,14 @@ grep -q "listening" "$OUT/receiver.log" || die "receiver never reported 'listeni
 echo ">>> [$NAME] replaying $COUNT msgs @ $([[ $RATE == 0 ]] && echo max || echo "$RATE/s") ..."
 REPLAY_ARGS=("$DATA" 127.0.0.1 "$PORT" --count "$COUNT" --cpu "$REPLAY_CPU")
 [[ $RATE != 0 ]] && REPLAY_ARGS+=(--rate "$RATE")
+[[ $MODE == rev3 ]] && REPLAY_ARGS+=(--timestamp)
 "$B/itch_replay" "${REPLAY_ARGS[@]}" > "$OUT/replay.log" 2>&1
 
-wait $RX_PID || true                          # receiver exits after 2 s idle
+if wait "$RX_PID"; then
+    RX_STATUS=0
+else
+    RX_STATUS=$?
+fi
 trap - EXIT
 
 # ---- analyse -----------------------------------------------------------------------
@@ -122,6 +156,7 @@ if [[ -f $OUT/analyze.txt ]]; then
 fi
 
 status=PASS; why=
+[[ $RX_STATUS == 0 ]] || { status=FAIL; why+=" receiver_exit=$RX_STATUS"; }
 [[ ${sent:-x} == "${COUNT}" ]]          || { status=FAIL; why+=" sent!=count"; }
 [[ ${recv_n:-x} == "${sent:-y}" ]]      || { status=FAIL; why+=" received!=sent"; }
 [[ ${lost:-x} == 0 ]]                   || { status=FAIL; why+=" lost=$lost"; }
@@ -133,11 +168,11 @@ grep -q "first seq" "$OUT/receiver.log" && { status=FAIL; why+=" late-start"; }
 
 # ---- summary ---------------------------------------------------------------------------
 SUM=$ROOT/results/summary.csv
-[[ -f $SUM ]] || echo "time,name,mode,rate,count,received,lost,max_depth,p50_ns,p99_ns,p999_ns,max_ns,status,dir" > "$SUM"
-echo "$STAMP,$NAME${TAG:+_$TAG},$MODE,$RATE,$COUNT,${recv_n:-},${lost:-},${depth:-},${p50:-},${p99:-},${p999:-},${pmax:-},$status,$(basename "$OUT")" >> "$SUM"
+[[ -f $SUM ]] || echo \
+"time,name,mode,opt,march,lto,pgo,rate,count,received,lost,max_depth,p50_ns,p99_ns,p999_ns,max_ns,status,dir" \
+> "$SUM"
 
-echo "<<< [$NAME] $status${why:+ ($why )}  received=${recv_n:-?} lost=${lost:-?} depth=${depth:--}" \
-     "total p50/p99/p99.9/max = ${p50:--}/${p99:--}/${p999:--}/${pmax:--} ns"
+echo "$STAMP,$NAME${TAG:+_$TAG},$MODE,$OPT_LEVEL,$MARCH,$LTO,$PGO,$RATE,$COUNT,${recv_n:-},${lost:-},${depth:-},${p50:-},${p99:-},${p999:-},${pmax:-},$status,$(basename "$OUT")" \
+>> "$SUM"
 echo "    results: $OUT"
 [[ $status == PASS ]]
-

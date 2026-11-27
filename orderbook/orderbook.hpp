@@ -44,6 +44,90 @@ struct BookStats {
 
 class OrderBook {
 public:
+    struct OrderInfo {
+        uint16_t locate;
+        char side;
+        uint32_t price;
+        uint32_t shares;
+    };
+
+    bool has_price_level(uint16_t locate, char side, uint32_t price) const {
+        const Book& b = books_[locate];
+
+        if (side == 'B')
+            return b.bids.find(price) != b.bids.end();
+
+        return b.asks.find(price) != b.asks.end();
+    }
+
+    uint64_t price_level_shares(
+        uint16_t locate,
+        char side,
+        uint32_t price) const {
+        const Book& b = books_[locate];
+
+        if (side == 'B') {
+            const auto it = b.bids.find(price);
+            return it == b.bids.end() ? 0 : it->second;
+        }
+
+        const auto it = b.asks.find(price);
+        return it == b.asks.end() ? 0 : it->second;
+    }
+
+    bool get_order(uint64_t ref, OrderInfo& out) const {
+        const auto it = orders_.find(ref);
+
+        if (it == orders_.end())
+            return false;
+
+        const Order& o = it->second;
+        out = {o.locate, o.side, o.price, o.shares};
+        return true;
+    }
+
+    // Called AFTER timing. Independent of unordered_map iteration order.
+// Useful for regression comparisons, but not a proof of correctness.
+uint64_t fingerprint() const {
+    auto mix = [](uint64_t x) -> uint64_t{
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    };
+
+    uint64_t order_hash = 0;
+    for (const auto& [ref, o] : orders_) {
+        uint64_t h = mix(ref);
+        h = mix(h ^ o.price);
+        h = mix(h ^ o.shares);
+        h = mix(h ^ o.locate);
+        h = mix(h ^ static_cast<unsigned char>(o.side));
+        order_hash += h;
+    }
+
+    uint64_t level_hash = 0;
+    for (std::size_t loc = 0; loc < books_.size(); ++loc) {
+        const auto& b = books_[loc];
+
+        for (const auto& [price, shares] : b.bids) {
+            uint64_t h = mix(loc);
+            h = mix(h ^ uint64_t('B'));
+            h = mix(h ^ price);
+            level_hash += mix(h ^ shares);
+        }
+
+        for (const auto& [price, shares] : b.asks) {
+            uint64_t h = mix(loc);
+            h = mix(h ^ uint64_t('S'));
+            h = mix(h ^ price);
+            level_hash += mix(h ^ shares);
+        }
+    }
+
+    return mix(order_hash) ^ mix(level_hash);
+}
     OrderBook() : books_(65536) { orders_.reserve(1 << 22); }   // ~4M live orders, no rehash in hot path
 
     // Returns true if the message changed a book.
@@ -155,4 +239,3 @@ private:
 };
 
 }  // namespace itch
-

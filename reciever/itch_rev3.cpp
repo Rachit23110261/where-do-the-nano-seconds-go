@@ -2,7 +2,7 @@
 //
 //   Thread A (rx):     recv -> t_rx=tsc() -> validate -> seq check -> push Slot
 //   Thread B (parse):  pop -> t_deq=tsc() -> book.apply -> t_book=tsc()
-//                      -> push Trace{t_rx,t_deq,t_book,type} into trace ring
+//                      -> push Trace{t_send,t_rx,t_deq,t_book,type} into trace ring
 //   Thread C (logger): drain trace ring -> big fwrite() batches -> trace file
 //
 // Hot-path rules: no printf, no file I/O, no allocation, never block on the
@@ -11,13 +11,15 @@
 // Stages (all in TSC cycles, converted to ns by the analyser):
 //   queue  = t_deq  - t_rx    (copy + push + time waiting in SPSC + pop)
 //   book   = t_book - t_deq   (order-book update)
-//   total  = t_book - t_rx    (user-space receive -> book updated)
+//   total  = t_book - t_rx    (receive return -> book updated)
+//   e2e    = t_book - t_send  (sender timestamp -> book updated; with --sender-tsc)
 //
-// Packet: [uint64 seq][uint16 len BE][ITCH msg]
+// Packet: [uint64 seq][optional uint64 sender TSC][uint16 len BE][ITCH msg]
 // Build:  g++ -O2 -std=c++20 -Wall -Wextra -pthread -I../spsc -I../orderbook
 //         -o itch_rev3 itch_rev3.cpp
 // Usage:  ./itch_rev3 <port> [--rcvbuf N] [--rx-cpu C] [--parse-cpu C]
 //                     [--log-cpu C] [--mlock] [--trace FILE] [--sample K]
+//                     [--sender-tsc]
 
 #include "../spsc/spsc.hpp"
 #include "../orderbook/orderbook.hpp"
@@ -27,7 +29,9 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <array>
@@ -38,33 +42,38 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+#include <time.h>
 
 namespace {
 
 constexpr std::size_t kMaxMsg    = 55;          // largest ITCH 5.0 msg is 50 bytes
-constexpr std::size_t kQueueCap  = 1 << 16;     // 65,536 x 64 B  = 4 MB
-constexpr std::size_t kTraceCap  = 1 << 20;     // 1,048,576 x 32 B = 32 MB
+constexpr std::size_t kQueueCap  = 1 << 16;     // 65,536 slots
+constexpr std::size_t kTraceCap  = 1 << 20;     // 1,048,576 x 40 B = 40 MB
 constexpr std::size_t kLogBatch  = 1 << 16;     // records per fwrite
 
+enum class RxMode { Recv, Recvmmsg, BusyPoll };
+constexpr unsigned kMaxBatch = 64;
+
 struct alignas(64) Slot {
-    uint64_t t_rx;
+    uint64_t t_send, t_rx;
     uint8_t  len;
     uint8_t  msg[kMaxMsg];
 };
-static_assert(sizeof(Slot) == 64, "Slot must be one cache line");
+static_assert(sizeof(Slot) == 128, "Slot with dual timestamps spans two cache lines");
 
-struct Trace {                                   // 32 bytes, matches analyser dtype
-    uint64_t t_rx, t_deq, t_book;
+struct Trace {                                   // 40 bytes, matches analyser dtype
+    uint64_t t_send, t_rx, t_deq, t_book;
     uint8_t  type;
     uint8_t  pad[7];
 };
-static_assert(sizeof(Trace) == 32, "Trace layout is a file format");
+static_assert(sizeof(Trace) == 40, "Trace layout is a file format");
 
 struct TraceHeader {                             // 32 bytes at file start
-    char     magic[8];                           // "ITCHTRC1"
+    char     magic[8];                           // "ITCHTRC2"
     double   cycles_per_ns;
     uint64_t records;                            // patched at end
     uint64_t dropped;                            // patched at end
@@ -97,18 +106,25 @@ struct Args {
     bool mlock = false;
     std::string trace = "trace.bin";
     uint64_t sample = 1;                         // record every K-th message
+    RxMode rx_mode = RxMode::Recv;
+    unsigned batch = 16;
+    uint64_t expect = 0;                         // 0 means idle-timeout shutdown
+    bool sender_tsc = false;
 };
 
 Args parse_args(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s <port> [--rcvbuf N] [--rx-cpu C] [--parse-cpu C] "
-                             "[--log-cpu C] [--mlock] [--trace FILE] [--sample K]\n", argv[0]);
+                             "[--log-cpu C] [--mlock] [--trace FILE] [--sample K] "
+                             "[--rx-mode recv|recvmmsg|busy-poll] "
+                             "[--batch N] [--expect N] [--sender-tsc]\n", argv[0]);
         std::exit(2);
     }
     Args a; a.port = uint16_t(std::stoul(argv[1]));
     for (int i = 2; i < argc; ++i) {
         std::string o = argv[i];
         if (o == "--mlock") { a.mlock = true; continue; }
+        if (o == "--sender-tsc") { a.sender_tsc = true; continue; }
         if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", o.c_str()); std::exit(2); }
         if      (o == "--rcvbuf")    a.rcvbuf    = std::stoi(argv[++i]);
         else if (o == "--rx-cpu")    a.rx_cpu    = std::stoi(argv[++i]);
@@ -116,6 +132,53 @@ Args parse_args(int argc, char** argv) {
         else if (o == "--log-cpu")   a.log_cpu   = std::stoi(argv[++i]);
         else if (o == "--trace")     a.trace     = argv[++i];
         else if (o == "--sample")    a.sample    = std::max<uint64_t>(1, std::stoull(argv[++i]));
+        else if (o == "--rx-mode") {
+            const std::string mode = argv[++i];
+            if (mode == "recv") {
+                a.rx_mode = RxMode::Recv;
+            } else if (mode == "recvmmsg") {
+                a.rx_mode = RxMode::Recvmmsg;
+            } else if (mode == "busy-poll") {
+                a.rx_mode = RxMode::BusyPoll;
+            } else {
+                std::fprintf(stderr,
+                             "--rx-mode must be recv, recvmmsg, or busy-poll\n");
+                std::exit(2);
+            }
+        }
+        else if (o == "--batch") {
+            try {
+                const std::string value = argv[++i];
+                std::size_t used = 0;
+                const auto n = std::stoul(value, &used);
+                if (used != value.size() || n == 0 || n > kMaxBatch)
+                    throw std::invalid_argument("batch");
+                a.batch = static_cast<unsigned>(n);
+            } catch (const std::exception&) {
+                std::fprintf(stderr, "--batch must be an integer from 1 to %u\n",
+                             kMaxBatch);
+                std::exit(2);
+            }
+        }
+        else if (o == "--expect") {
+            try {
+                const std::string value = argv[++i];
+                if (value.empty() || value.front() == '-')
+                    throw std::invalid_argument("expect");
+
+                std::size_t used = 0;
+                const auto n = std::stoull(value, &used);
+
+                if (used != value.size() || n == 0)
+                    throw std::invalid_argument("expect");
+
+                a.expect = n;
+            } catch (const std::exception&) {
+                std::fprintf(stderr,
+                             "--expect must be a positive integer\n");
+                std::exit(2);
+            }
+        }
         else { std::fprintf(stderr, "unknown option %s\n", o.c_str()); std::exit(2); }
     }
     return a;
@@ -129,7 +192,8 @@ int open_socket(const Args& a) {
     getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &actual, &sl);
     std::printf("SO_RCVBUF actual = %d bytes\n", actual);
     timeval tv{2, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0)
+        die("SO_RCVTIMEO");
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(a.port);
@@ -143,41 +207,276 @@ struct RxStats {
     uint64_t received = 0, lost = 0, reordered = 0, malformed = 0, expected = 0;
     uint64_t first_seq = UINT64_MAX, queue_full = 0, max_depth = 0;
     uint64_t t_first = 0, t_last = 0;
+    uint64_t datagrams = 0;
+    uint64_t receive_calls = 0;
+    uint64_t receive_attempts = 0;
+    uint64_t empty_polls = 0;
+    uint64_t busy_poll_pauses = 0;
+    uint64_t rx_cpu_ns = 0;
+    uint64_t involuntary_context_switches = 0;
+    std::array<uint64_t, kMaxBatch + 1> batch_hist{};
 };
 
-void rx_loop(int fd, Queue& q, std::atomic<bool>& rx_done, RxStats& s) {
-    alignas(64) uint8_t buf[2048];
-    Slot slot;
-    for (;;) {
-        ssize_t r = recv(fd, buf, sizeof buf, 0);
-        const uint64_t t = tscx::tsc();                         // T1: right after recv
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) { if (s.received) break; continue; }
-            die("recv");
-        }
-        if (r < 11) { ++s.malformed; continue; }
-        const uint16_t n = uint16_t((buf[8] << 8) | buf[9]);
-        if (size_t(r) != 10u + n || n > kMaxMsg) { ++s.malformed; continue; }
+static uint64_t thread_cpu_ns() {
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+        die("CLOCK_THREAD_CPUTIME_ID");
+    return uint64_t(ts.tv_sec) * 1'000'000'000ULL + uint64_t(ts.tv_nsec);
+}
 
-        uint64_t seq; std::memcpy(&seq, buf, 8);
-        if (s.first_seq == UINT64_MAX) {
-            s.first_seq = seq; s.t_first = tscx::mono_ns();
-            if (seq != 0) std::fprintf(stderr, "WARNING: first seq = %llu (receiver started late?)\n",
-                                       (unsigned long long)seq);
-        }
-        if (seq >= s.expected) { s.lost += seq - s.expected; s.expected = seq + 1; }
-        else { ++s.reordered; if (s.lost) --s.lost; }
+static uint64_t thread_involuntary_context_switches() {
+    rusage usage{};
+    if (getrusage(RUSAGE_THREAD, &usage) != 0)
+        die("getrusage(RUSAGE_THREAD)");
+    return static_cast<uint64_t>(usage.ru_nivcsw);
+}
 
-        slot.t_rx = t;
-        slot.len  = uint8_t(n);
-        std::memcpy(slot.msg, buf + 10, n);
-        if (!q.try_push(slot)) { ++s.queue_full; while (!q.try_push(slot)) cpu_relax(); }
-        if ((s.received & 1023) == 0) { uint64_t d = q.size_approx(); if (d > s.max_depth) s.max_depth = d; }
-        ++s.received;
+void rx_loop(int fd, Queue& q, std::atomic<bool>& rx_done, RxStats& s,
+             RxMode mode, unsigned batch, uint64_t expect, bool sender_tsc) {
+    constexpr std::size_t kDatagramBuffer = 2048;
+
+    // Separate arrays: recvmmsg expects a contiguous mmsghdr array.
+    // Allocate and initialize everything once, before the receive loop.
+    alignas(64) std::array<
+        std::array<uint8_t, kDatagramBuffer>, kMaxBatch> buffers{};
+    std::array<iovec, kMaxBatch> iov{};
+    std::array<mmsghdr, kMaxBatch> hdrs{};
+
+    for (unsigned i = 0; i < batch; ++i) {
+        iov[i].iov_base = buffers[i].data();
+        iov[i].iov_len = buffers[i].size();
+        hdrs[i].msg_hdr.msg_iov = &iov[i];
+        hdrs[i].msg_hdr.msg_iovlen = 1;
     }
+
+    Slot slot{};
+
+    auto consume = [&](const uint8_t* buf, std::size_t len,
+                       bool truncated, uint64_t t_rx) {
+        const std::size_t header_len = 10 + (sender_tsc ? 8 : 0);
+        if (truncated || len > kDatagramBuffer || len < header_len + 1) {
+            ++s.malformed;
+            return;
+        }
+
+        const std::size_t len_offset = sender_tsc ? 16 : 8;
+        const uint16_t n = uint16_t((uint16_t(buf[len_offset]) << 8) |
+                                    buf[len_offset + 1]);
+        if (len != header_len + n || n > kMaxMsg) {
+            ++s.malformed;
+            return;
+        }
+
+        // Minimum lengths needed by the current OrderBook::apply().
+        // The socket framing check alone does not guarantee these.
+        unsigned min_len = 11;
+        const uint8_t* msg = buf + header_len;
+        switch (msg[0]) {
+            case 'R': min_len = 19; break;
+            case 'A': min_len = 36; break;
+            case 'F': min_len = 40; break;
+            case 'E': min_len = 31; break;
+            case 'C': min_len = 36; break;
+            case 'X': min_len = 23; break;
+            case 'D': min_len = 19; break;
+            case 'U': min_len = 35; break;
+        }
+        if (n < min_len) {
+            ++s.malformed;
+            return;
+        }
+
+        uint64_t seq;
+        std::memcpy(&seq, buf, sizeof seq);  // replayer's host byte order
+        uint64_t t_send = 0;
+        if (sender_tsc)
+            std::memcpy(&t_send, buf + 8, sizeof t_send);
+
+        if (s.received == 0) {
+            s.first_seq = seq;
+            s.t_first = tscx::mono_ns();
+            if (seq != 0) {
+                std::fprintf(stderr, "WARNING: first seq = %llu\n",
+                             static_cast<unsigned long long>(seq));
+            }
+        }
+
+        if (seq >= s.expected) {
+            s.lost += seq - s.expected;
+            s.expected = seq + 1;
+        } else {
+            // Could be late or duplicated. Do not silently erase a gap.
+            ++s.reordered;
+        }
+
+        slot.t_send = t_send;
+        slot.t_rx = t_rx;
+        slot.len = static_cast<uint8_t>(n);
+        std::memcpy(slot.msg, msg, n);
+
+        if (!q.try_push(slot)) {
+            ++s.queue_full;
+            while (!q.try_push(slot))
+                cpu_relax();
+        }
+
+        if ((s.received & 1023) == 0) {
+            const uint64_t depth = q.size_approx();
+            if (depth > s.max_depth)
+                s.max_depth = depth;
+        }
+
+        ++s.received;
+    };
+
+    bool cpu_started = false;
+    uint64_t cpu_start = 0;
+
+    // Used only when --expect was not supplied.
+    uint64_t last_datagram_ns = 0;
+    uint64_t empty_check_counter = 0;
+    constexpr uint64_t kIdleExitNs = 2'000'000'000ULL;
+    const uint64_t involuntary_cs_start =
+        thread_involuntary_context_switches();
+
+    for (;;) {
+        int count = -1;
+        std::size_t single_len = 0;
+
+        ++s.receive_attempts;
+
+        if (mode == RxMode::Recv) {
+            const ssize_t len = recv(
+                fd,
+                buffers[0].data(),
+                buffers[0].size(),
+                MSG_TRUNC);
+
+            if (len >= 0) {
+                count = 1;
+                single_len = static_cast<std::size_t>(len);
+            }
+        } else if (mode == RxMode::Recvmmsg) {
+            count = recvmmsg(
+                fd,
+                hdrs.data(),
+                batch,
+                MSG_WAITFORONE | MSG_TRUNC,
+                nullptr);
+        } else {
+            // User-space polling: never sleep waiting for the socket.
+            const ssize_t len = recv(
+                fd,
+                buffers[0].data(),
+                buffers[0].size(),
+                MSG_DONTWAIT | MSG_TRUNC);
+
+            if (len >= 0) {
+                count = 1;
+                single_len = static_cast<std::size_t>(len);
+            }
+        }
+
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (mode != RxMode::BusyPoll) {
+                    // Blocking recv/recvmmsg: SO_RCVTIMEO expired.
+                    if (s.datagrams != 0)
+                        break;
+
+                    // Receiver started before the sender.
+                    continue;
+                }
+
+                // Busy-poll mode.
+                ++s.empty_polls;
+                ++s.busy_poll_pauses;
+                cpu_relax();
+
+                if (expect != 0) {
+                    // With --expect, keep polling until the requested
+                    // number arrives. A benchmark-side timeout should
+                    // terminate a broken run.
+                    continue;
+                }
+
+                // General mode without --expect: periodically check
+                // whether traffic has been idle for two seconds.
+                if (s.datagrams != 0 &&
+                    (++empty_check_counter & 4095ULL) == 0) {
+                    const uint64_t now = tscx::mono_ns();
+
+                    if (now - last_datagram_ns >= kIdleExitNs)
+                        break;
+                }
+
+                continue;
+            }
+
+            die(mode == RxMode::Recv
+                    ? "recv"
+                    : mode == RxMode::Recvmmsg
+                          ? "recvmmsg"
+                          : "busy-poll recv");
+        }
+
+        if (count == 0)
+            continue;
+
+        // Timestamp immediately after the receive call returns. All entries
+        // in a batch share it, so earlier entries count toward later ones.
+        const uint64_t t_rx = tscx::tsc();
+
+        if (!cpu_started) {
+            cpu_start = thread_cpu_ns();
+            cpu_started = true;
+        }
+
+        if (expect == 0)
+            last_datagram_ns = tscx::mono_ns();
+        empty_check_counter = 0;
+
+        ++s.receive_calls;
+        s.datagrams += static_cast<unsigned>(count);
+        ++s.batch_hist[static_cast<unsigned>(count)];
+
+        if (mode == RxMode::Recvmmsg) {
+            for (int i = 0; i < count; ++i) {
+                consume(
+                    buffers[i].data(),
+                    hdrs[i].msg_len,
+                    (hdrs[i].msg_hdr.msg_flags & MSG_TRUNC) != 0,
+                    t_rx);
+            }
+        } else {
+            const bool truncated = single_len > buffers[0].size();
+            consume(buffers[0].data(), single_len, truncated, t_rx);
+        }
+
+        if (expect != 0 && s.received >= expect)
+            break;
+    }
+
+    if (cpu_started)
+        s.rx_cpu_ns = thread_cpu_ns() - cpu_start;
+    s.involuntary_context_switches =
+        thread_involuntary_context_switches() - involuntary_cs_start;
     s.t_last = tscx::mono_ns();
     rx_done.store(true, std::memory_order_release);
+}
+
+const char* rx_mode_name(RxMode mode) {
+    switch (mode) {
+        case RxMode::Recv:
+            return "recv";
+        case RxMode::Recvmmsg:
+            return "recvmmsg";
+        case RxMode::BusyPoll:
+            return "busy-poll";
+    }
+
+    return "unknown";
 }
 
 // ---- Thread B: parse + book + trace -------------------------------------------------
@@ -199,7 +498,7 @@ void parse_loop(Queue& q, TraceQueue& tq, std::atomic<bool>& rx_done,
         ++p.parsed;
         if (++k == sample) {
             k = 0;
-            Trace tr{sl.t_rx, t_deq, t_book, sl.msg[0], {}};
+            Trace tr{sl.t_send, sl.t_rx, t_deq, t_book, sl.msg[0], {}};
             if (tq.try_push(tr)) ++p.traced; else ++p.trace_dropped;   // never block
         }
     };
@@ -259,7 +558,7 @@ int main(int argc, char** argv) {
     // ---- trace file ----
     FILE* f = std::fopen(a.trace.c_str(), "wb");
     if (!f) die("fopen trace");
-    TraceHeader h{}; std::memcpy(h.magic, "ITCHTRC1", 8); h.cycles_per_ns = cpn;
+    TraceHeader h{}; std::memcpy(h.magic, "ITCHTRC2", 8); h.cycles_per_ns = cpn;
     std::fwrite(&h, sizeof h, 1, f);
 
     int fd = open_socket(a);
@@ -278,18 +577,56 @@ int main(int argc, char** argv) {
     std::thread parser(parse_loop, std::ref(*q), std::ref(*tq), std::ref(rx_done),
                        std::ref(parse_done), a.sample, std::ref(ps));
     pin_thread(parser, a.parse_cpu);
-    std::thread rx(rx_loop, fd, std::ref(*q), std::ref(rx_done), std::ref(rs));
+    std::thread rx(rx_loop, fd, std::ref(*q), std::ref(rx_done), std::ref(rs),
+                   a.rx_mode, a.batch, a.expect, a.sender_tsc);
     pin_thread(rx, a.rx_cpu);
+    pthread_setname_np(logger.native_handle(), "logger");
+    pthread_setname_np(parser.native_handle(), "parse");
+    pthread_setname_np(rx.native_handle(),     "rx");
 
     rx.join(); parser.join(); logger.join();
     close(fd);
+
+    std::printf(
+                "rx mode=%s batch_limit=%u expect=%llu sender_tsc=%s "
+                "attempts=%llu successful_calls=%llu datagrams=%llu "
+                "datagrams_per_call=%.3f rx_cpu_ns_per_datagram=%.1f\n",
+                rx_mode_name(a.rx_mode),
+                a.rx_mode == RxMode::Recvmmsg ? a.batch : 1u,
+                static_cast<unsigned long long>(a.expect),
+                a.sender_tsc ? "enabled" : "disabled",
+                static_cast<unsigned long long>(rs.receive_attempts),
+                static_cast<unsigned long long>(rs.receive_calls),
+                static_cast<unsigned long long>(rs.datagrams),
+                rs.receive_calls
+                    ? double(rs.datagrams) / double(rs.receive_calls)
+                    : 0.0,
+                rs.datagrams
+                    ? double(rs.rx_cpu_ns) / double(rs.datagrams)
+                    : 0.0);
+
+    std::printf(
+        "rx empty_polls=%llu busy_poll_pauses=%llu "
+        "involuntary_context_switches=%llu\n",
+        static_cast<unsigned long long>(rs.empty_polls),
+        static_cast<unsigned long long>(rs.busy_poll_pauses),
+        static_cast<unsigned long long>(rs.involuntary_context_switches));
+
+    std::printf("rx batch histogram:");
+    for (unsigned n = 1; n <= kMaxBatch; ++n) {
+        if (rs.batch_hist[n])
+            std::printf(" %u:%llu", n,
+                        static_cast<unsigned long long>(rs.batch_hist[n]));
+    }
+    std::putchar('\n');
 
     h.records = written; h.dropped = ps.trace_dropped;
     std::fseek(f, 0, SEEK_SET);
     std::fwrite(&h, sizeof h, 1, f);
     std::fclose(f);
 
-    const double secs = (rs.t_last - rs.t_first) / 1e9 - 2.0;   // minus idle timeout
+    const double elapsed_secs = (rs.t_last - rs.t_first) / 1e9;
+    const double secs = elapsed_secs - (a.expect == 0 ? 2.0 : 0.0);
     const auto& b = ps.book->stats();
     std::printf("received   = %llu\n", (unsigned long long)rs.received);
     std::printf("parsed     = %llu %s\n", (unsigned long long)ps.parsed,
@@ -307,4 +644,3 @@ int main(int argc, char** argv) {
     std::printf("trace: written=%llu dropped=%llu -> %s\n",
                 (unsigned long long)written, (unsigned long long)ps.trace_dropped, a.trace.c_str());
 }
-
